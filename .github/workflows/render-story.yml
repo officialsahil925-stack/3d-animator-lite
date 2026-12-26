@@ -1,0 +1,93 @@
+name: render-story
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'stills (fast 1-min preview) or video (MP4 story)'
+        type: choice
+        default: stills
+        options:
+          - stills
+          - video
+      shots:
+        description: 'Comma-separated parts (e.g. examples/lanterns,examples/paper-boat)'
+        type: string
+        default: 'examples/lanterns'
+      size:
+        description: 'Resolution'
+        type: choice
+        default: '960x540'
+        options:
+          - '640x360'
+          - '960x540'
+          - '1280x720'
+          - '1920x1080'
+      subframes:
+        description: 'Quality (2=fast test, 4=good, 8=high, 16=cinema)'
+        type: choice
+        default: '4'
+        options:
+          - '2'
+          - '4'
+          - '8'
+          - '16'
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CHROME_FLAGS: '--disable-dev-shm-usage'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check Chrome and FFmpeg
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
+          echo "CHROME_PATH=$CHROME" >> "$GITHUB_ENV"
+      - name: Render Story Parts
+        env:
+          MODE: ${{ inputs.mode }}
+          SHOTS: ${{ inputs.shots }}
+          SIZE: ${{ inputs.size }}
+          SUBN: ${{ inputs.subframes }}
+        run: |
+          set -euo pipefail
+          RENDER=$(find . -maxdepth 4 -name "render.mjs" | head -n 1)
+          DIR=$(dirname "$RENDER")
+          OUT="$GITHUB_WORKSPACE/render_output"
+          mkdir -p "$OUT"
+          cd "$DIR"
+          npm ci || npm install
+          if [ -z "${CHROME_PATH:-}" ]; then
+            npx @puppeteer/browsers install chrome@stable --path .
+          fi
+          IFS=',' read -ra PARTS <<< "$SHOTS"
+          IDX=0
+          : > "$OUT/concat.txt"
+          for RAW in "${PARTS[@]}"; do
+            SHOT=$(echo "$RAW" | xargs)
+            [ -z "$SHOT" ] && continue
+            IDX=$((IDX + 1))
+            POUT="$OUT/part_${IDX}"
+            echo "=== Part $IDX: $SHOT ($MODE $SIZE n=$SUBN) ==="
+            node render.mjs "--$MODE" "--n=$SUBN" "--size=$SIZE" "--out=$POUT" "$SHOT"
+            if [ "$MODE" = "video" ]; then
+              MP4="$POUT/test.mp4"
+              [ -f "$POUT/film.mp4" ] && MP4="$POUT/film.mp4"
+              echo "file '$MP4'" >> "$OUT/concat.txt"
+            fi
+          done
+          if [ "$MODE" = "video" ] && [ -s "$OUT/concat.txt" ]; then
+            ffmpeg -y -f concat -safe 0 -i "$OUT/concat.txt" -c copy "$OUT/story_final.mp4"
+            ls -lh "$OUT/story_final.mp4"
+          fi
+      - name: Upload Rendered Output
+        uses: actions/upload-artifact@v4
+        with:
+          name: story-render-${{ inputs.mode }}
+          path: render_output
